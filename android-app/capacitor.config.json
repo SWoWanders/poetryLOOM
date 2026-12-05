@@ -1,0 +1,9 @@
+{
+  "appId": "io.github.swowanders.poetryloom",
+  "appName": "The Loom",
+  "webDir": "www",
+  "backgroundColor": "#1A1410",
+  "android": {
+    "allowMixedContent": false
+  }
+}
