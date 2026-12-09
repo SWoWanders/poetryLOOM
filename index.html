@@ -31,7 +31,8 @@ const { useState, useRef, useEffect, useContext, createContext } = React;
 const MAX_ROUNDS = 6;
 const SCORE_TARGET = 9;
 const SEGMENT_TARGET = 3;
-const CLAUDE_MODEL = "claude-sonnet-4-6";
+// Free text AI: Gemini free tier, with Cloudflare Workers AI taking over when Gemini's daily limit runs out.
+const GEMINI_DIRECT_MODELS = { quality: ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash-lite"], volume: ["gemini-flash-lite-latest", "gemini-2.5-flash-lite", "gemini-flash-latest"] };
 
 // ---------- palettes, one per mode ----------
 const MANUSCRIPT_PALETTE = {
@@ -248,37 +249,53 @@ function randomPremise(mode, current) {
   return options[Math.floor(Math.random() * options.length)] || mode.premises[0];
 }
 
-// ---------- Claude (text) ----------
-async function callClaude(apiKey, system, user, maxTokens = 1000) {
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-      "anthropic-dangerous-direct-browser-access": "true",
-    },
-    body: JSON.stringify({
-      model: CLAUDE_MODEL,
-      max_tokens: maxTokens,
-      system,
-      messages: [{ role: "user", content: user }],
-    }),
-  });
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Claude API error ${res.status}: ${errText.slice(0, 200)}`);
+// ---------- Free text AI (writer, critics, illustrator's prompt) ----------
+// `ai` is either your SWoW/CutLab Worker URL (https://…workers.dev, holds your keys, falls back to
+// Workers AI) or a free Gemini key (AIza…) used straight from this browser.
+let lastEngine = "";
+async function callFreeAI(ai, system, user, maxTokens = 1000, opts = {}) {
+  const v = String(ai || "").trim();
+  if (/^https?:\/\//i.test(v)) {
+    const res = await fetch(v.replace(/\/+$/, "") + "/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ system, prompt: user, maxTokens, json: !!opts.json, prefer: opts.prefer || "quality" }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.error) throw new Error(`Free AI: ${(data.error && data.error.message) || "HTTP " + res.status}`);
+    lastEngine = `${data.engine === "gemini" ? "Gemini" : "Workers AI"} · ${data.model}`;
+    return { text: String(data.text || "").trim() };
   }
-  const data = await res.json();
-  const text = (data.content || [])
-    .filter((b) => b.type === "text")
-    .map((b) => b.text)
-    .join("\n");
-  return { text: text.trim() };
+  const tried = [];
+  for (const model of GEMINI_DIRECT_MODELS[opts.prefer === "volume" ? "volume" : "quality"]) {
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(v)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: system }] },
+          contents: [{ role: "user", parts: [{ text: user }] }],
+          generationConfig: { maxOutputTokens: Math.max(maxTokens * 2, 2048), temperature: 0.8, ...(opts.json ? { responseMimeType: "application/json" } : {}) },
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(`HTTP ${res.status} ${(data.error && data.error.message) || ""}`);
+      const text = ((data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [])
+        .filter((p) => p.text && !p.thought).map((p) => p.text).join("").trim();
+      if (!text) throw new Error("empty reply");
+      lastEngine = `Gemini · ${model}`;
+      return { text };
+    } catch (e) {
+      tried.push(`${model}: ${String(e.message || e).slice(0, 120)}`);
+    }
+  }
+  throw new Error("Free AI (Gemini): " + tried.join(" | "));
 }
 
 function stripFence(s) {
-  return s.replace(/^```[a-z]*\n?/i, "").replace(/```$/i, "").trim();
+  s = s.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/^```[a-z]*\n?/i, "").replace(/```$/i, "").trim();
+  const a = s.indexOf("{"), b = s.lastIndexOf("}");
+  return a >= 0 && b > a ? s.slice(a, b + 1) : s;
 }
 
 function parseScoreJSON(raw) {
@@ -737,7 +754,7 @@ function ModeSelect({ onSelect }) {
   );
 }
 
-const STORAGE_KEYS = { anthropic: "loom_anthropicKey", url: "loom_workerUrl", secret: "loom_workerSecret" };
+const STORAGE_KEYS = { anthropic: "loom_freeAI", url: "loom_workerUrl", secret: "loom_workerSecret" };
 
 function readSavedKeys() {
   try {
@@ -781,16 +798,18 @@ function ApiKeyGate({ onSubmit }) {
   return (
     <div style={{ maxWidth: 460, margin: "60px auto", background: "#fff9ef", border: `1px solid ${C.parchmentDark}`, borderRadius: 6, padding: 28, fontFamily: "'Crimson Text', serif" }}>
       <div style={{ fontFamily: "'Playfair Display', serif", fontWeight: 900, fontSize: 22, marginBottom: 8, color: C.ink }}>
-        Claude + your own Cloudflare Worker
+        Free AI + your own Cloudflare Worker
       </div>
       <p style={{ color: C.inkFaint, fontSize: 14, lineHeight: 1.5 }}>
-        Claude handles the writer and both Critics. The Illustrator and narrator both call a small Worker you deploy
+        Free AI handles the writer and both Critics: Gemini's free tier, with Cloudflare Workers AI taking over when
+        Gemini's daily limit runs out. Paste your CutLab Worker URL (it holds your keys), or just a free Gemini key
+        from aistudio.google.com/apikey. The Illustrator and narrator both call a small Worker you deploy
         on your own Cloudflare account (free, 10,000 neurons/day, no card). This page is public HTML on GitHub
         Pages, so nothing here is ever baked into the file itself — at most it's saved in this browser's local
         storage, on this device only.
       </p>
-      <label style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: C.inkFaint, textTransform: "uppercase" }}>Anthropic API key</label>
-      <input type="password" value={anthropicDraft} onChange={(e) => setAnthropicDraft(e.target.value)} placeholder="sk-ant-..."
+      <label style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: C.inkFaint, textTransform: "uppercase" }}>Free AI: CutLab Worker URL or Gemini key</label>
+      <input type="password" value={anthropicDraft} onChange={(e) => setAnthropicDraft(e.target.value)} placeholder="https://cutlab.your-name.workers.dev  or  AIza..."
         style={{ width: "100%", padding: 10, fontFamily: "'JetBrains Mono', monospace", fontSize: 13, border: `1px solid ${C.parchmentDark}`, borderRadius: 4, marginTop: 6, marginBottom: 16, boxSizing: "border-box" }} />
       <label style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: C.inkFaint, textTransform: "uppercase" }}>Worker URL</label>
       <input type="text" value={workerUrlDraft} onChange={(e) => setWorkerUrlDraft(e.target.value)} placeholder="https://loom-illustrator.your-subdomain.workers.dev"
@@ -929,15 +948,15 @@ function LoomApp({ mode, onRestart }) {
     let lastCritique = null;
     const poetSystem = mode.poetSystem(isFinal);
     for (let i = 0; i < MAX_ROUNDS; i++) {
-      setCurrent((c) => ({ ...c, stageLabel: `${mode.writerLabel} (Claude) · round ${i + 1} of ${MAX_ROUNDS}` }));
+      setCurrent((c) => ({ ...c, stageLabel: `${mode.writerLabel} (free AI) · round ${i + 1} of ${MAX_ROUNDS}` }));
       const userMsg = `Story premise: ${premise}\n\nStory so far:\n${storySoFar() || "(this is the opening segment)"}\n\n${
         lastCritique ? `Your previous draft:\n${poem}\n\nCritic's note to address:\n${lastCritique.note}` : "Write the next segment."
       }`;
-      const draftRes = await callClaude(anthropicKey, poetSystem, userMsg);
+      const draftRes = await callFreeAI(anthropicKey, poetSystem, userMsg, 1000, { prefer: "quality" });
       poem = draftRes.text;
 
-      setCurrent((c) => ({ ...c, stageLabel: `Critic (Claude) reading · round ${i + 1} of ${MAX_ROUNDS}` }));
-      const critiqueRaw = await callClaude(anthropicKey, mode.criticTextSystem, `Story so far:\n${storySoFar()}\n\nNew segment to score:\n${poem}`);
+      setCurrent((c) => ({ ...c, stageLabel: `Critic (free AI) reading · round ${i + 1} of ${MAX_ROUNDS}` }));
+      const critiqueRaw = await callFreeAI(anthropicKey, mode.criticTextSystem, `Story so far:\n${storySoFar()}\n\nNew segment to score:\n${poem}`, 400, { json: true, prefer: "volume" });
       const { obj, avg } = parseScoreJSON(critiqueRaw.text);
       const round = { avg, scores: obj, draft: poem };
       rounds.push(round);
@@ -953,15 +972,15 @@ function LoomApp({ mode, onRestart }) {
     let promptText = "";
     let lastCritique = null;
     for (let i = 0; i < MAX_ROUNDS; i++) {
-      setCurrent((c) => ({ ...c, stageLabel: `${mode.illustratorLabel} (Claude) drafting prompt · round ${i + 1} of ${MAX_ROUNDS}` }));
+      setCurrent((c) => ({ ...c, stageLabel: `${mode.illustratorLabel} (free AI) drafting prompt · round ${i + 1} of ${MAX_ROUNDS}` }));
       const userMsg = `Poem segment:\n${poem}\n\n${
         lastCritique ? `Your previous prompt:\n${promptText}\n\nCritic's note to address:\n${lastCritique.note}` : "Write the image-generation prompt for this segment."
       }`;
-      const draftRes = await callClaude(anthropicKey, mode.illustratorSystem, userMsg);
+      const draftRes = await callFreeAI(anthropicKey, mode.illustratorSystem, userMsg, 600, { prefer: "volume" });
       promptText = draftRes.text;
 
-      setCurrent((c) => ({ ...c, stageLabel: `Critic (Claude) reading prompt · round ${i + 1} of ${MAX_ROUNDS}` }));
-      const critiqueRaw = await callClaude(anthropicKey, mode.criticArtSystem, `Poem segment:\n${poem}\n\nImage prompt to critique:\n${promptText}`);
+      setCurrent((c) => ({ ...c, stageLabel: `Critic (free AI) reading prompt · round ${i + 1} of ${MAX_ROUNDS}` }));
+      const critiqueRaw = await callFreeAI(anthropicKey, mode.criticArtSystem, `Poem segment:\n${poem}\n\nImage prompt to critique:\n${promptText}`, 400, { json: true, prefer: "volume" });
       const { obj, avg } = parseScoreJSON(critiqueRaw.text);
       const round = { avg, scores: obj, promptText };
       rounds.push(round);
@@ -1019,7 +1038,7 @@ function LoomApp({ mode, onRestart }) {
             ← choose a different form
           </button>
           <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, letterSpacing: "0.2em", color: C.gold, textTransform: "uppercase", marginBottom: 8 }}>
-            {mode.writerLabel} & Critic (Claude) · {mode.illustratorLabel} (Cloudflare Workers AI, free) & Critic (Claude)
+            {mode.writerLabel} & Critic (free AI: Gemini / Workers AI) · {mode.illustratorLabel} (Cloudflare Workers AI, free) & Critic (free AI)
           </div>
           <h1 style={{ fontFamily: "'Playfair Display', serif", fontWeight: 900, fontSize: 40, margin: 0, color: C.ink }}>
             {mode.title}
